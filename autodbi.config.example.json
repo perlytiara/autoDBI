@@ -1,0 +1,14 @@
+{
+  "incoming": "E:\\SWITCH GAMES\\_.INCOMING._",
+  "installed": "E:\\SWITCH GAMES\\_.INSTALLED._",
+  "switch_install": "E:\\SwitchInstallMount",
+  "poll_seconds": 2.0,
+  "consume_timeout": 600.0,
+  "loop": false,
+  "no_wait_consume": false,
+  "manual_confirm_each_file": false,
+  "use_mtp_observation": false,
+  "disable_explorer_progress_monitor": false,
+  "estimated_transfer_mbps": 40,
+  "post_copy_buffer_seconds": 20
+}
