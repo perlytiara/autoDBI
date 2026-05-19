@@ -1,7 +1,7 @@
 {
   "incoming": "E:\\SWITCH GAMES\\_.INCOMING._",
   "installed": "E:\\SWITCH GAMES\\_.INSTALLED._",
-  "switch_install": "E:\\SwitchInstallMount",
+  "switch_install": "AUTO_DETECTED_BY_WINDOWS_SCRIPT",
   "poll_seconds": 2.0,
   "consume_timeout": 600.0,
   "loop": false,
@@ -9,6 +9,12 @@
   "manual_confirm_each_file": false,
   "use_mtp_observation": false,
   "disable_explorer_progress_monitor": false,
+  "no_recurse_packages": false,
+  "skip_install_verification": false,
+  "install_verify_timeout_seconds": 180,
+  "small_package_fast_path_mb": 32,
+  "small_package_fallback_wait_seconds": 0.5,
   "estimated_transfer_mbps": 40,
-  "post_copy_buffer_seconds": 20
+  "post_copy_buffer_seconds": 20,
+  "disable_auto_requeue_on_default": false
 }

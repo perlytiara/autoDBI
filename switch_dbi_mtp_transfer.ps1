@@ -11,6 +11,14 @@ param(
     [switch]$DisableExplorerProgressMonitor,
     [int]$EstimatedTransferMbps = 40,
     [int]$PostCopyBufferSeconds = 20,
+    [int]$SmallPackageFastPathMb = 32,
+    [double]$SmallPackageFallbackWaitSeconds = 0.5,
+    [switch]$NoRecursePackages,
+    [switch]$SkipInstallVerification,
+    [int]$InstallVerifyTimeoutSeconds = 180,
+    [switch]$VerifyOnly,
+    [switch]$RequeueMissing,
+    [string[]]$VerifyGames,
     [switch]$NoWaitConsume,
     [switch]$Loop,
     [switch]$DryRun
@@ -25,6 +33,7 @@ using System;
 using System.Text;
 using System.Collections.Generic;
 using System.Runtime.InteropServices;
+using System.Linq;
 
 public static class Win32CopyMonitor {
     public delegate bool EnumWindowsProc(IntPtr hWnd, IntPtr lParam);
@@ -92,6 +101,18 @@ public static class Win32CopyMonitor {
         if (pct > 100) pct = 100;
         return (int)Math.Round(pct);
     }
+
+    public static string[] GetChildWindowTexts(IntPtr hWnd) {
+        var texts = new List<string>();
+        EnumChildWindows(hWnd, (child, lParam) => {
+            string txt = WindowText(child);
+            if (!string.IsNullOrWhiteSpace(txt)) {
+                texts.Add(txt.Trim());
+            }
+            return true;
+        }, IntPtr.Zero);
+        return texts.Distinct().ToArray();
+    }
 }
 "@
 
@@ -113,7 +134,7 @@ function Get-OrderedFiles {
         return @()
     }
 
-    $baseMarkers = @("base", "[base]", "(base)", " v0", "_v0", "-v0")
+    $baseMarkers = @("base", "[base]", "(base)", " v0", "_v0", "-v0", "[v0]", "(v0)", "[0]")
     $updateMarkers = @("update", "[update]", "(update)", "patch", "upd", "[upd]", "(upd)")
 
     $base = @()
@@ -170,7 +191,316 @@ function Get-OrderedFiles {
     return $ordered
 }
 
+function Normalize-Name {
+    param([string]$Text)
+    if (-not $Text) { return "" }
+    $formD = $Text.Normalize([Text.NormalizationForm]::FormD)
+    $sb = New-Object System.Text.StringBuilder
+    foreach ($ch in $formD.ToCharArray()) {
+        $cat = [Globalization.CharUnicodeInfo]::GetUnicodeCategory($ch)
+        if ($cat -ne [Globalization.UnicodeCategory]::NonSpacingMark) {
+            [void]$sb.Append($ch)
+        }
+    }
+    return (($sb.ToString().ToLowerInvariant()) -replace "[^a-z0-9]", "")
+}
+
+function Get-GameFiles {
+    param([System.IO.DirectoryInfo]$GameFolder)
+    $searchOption = if ($NoRecursePackages) { "-File" } else { "-File -Recurse" }
+    if ($NoRecursePackages) {
+        return @(Get-ChildItem -LiteralPath $GameFolder.FullName -File | Where-Object { Test-GameFile -File $_ } | Sort-Object FullName)
+    }
+    return @(Get-ChildItem -LiteralPath $GameFolder.FullName -File -Recurse | Where-Object { Test-GameFile -File $_ } | Sort-Object FullName)
+}
+
+function Get-TitleIdsFromFiles {
+    param([System.IO.FileInfo[]]$Files)
+
+    $ids = @{}
+    foreach ($f in $Files) {
+        $matches = [regex]::Matches($f.Name, "[\[\(]([0-9A-Fa-f]{16})[\]\)]")
+        foreach ($m in $matches) {
+            $id = $m.Groups[1].Value.ToUpperInvariant()
+            $ids[$id] = $true
+        }
+    }
+    return @($ids.Keys | Sort-Object)
+}
+
+function Get-PrimaryTitleId {
+    param([System.IO.FileInfo]$File)
+    $m = [regex]::Match($File.Name, "[\[\(]([0-9A-Fa-f]{16})[\]\)]")
+    if ($m.Success) {
+        return $m.Groups[1].Value.ToUpperInvariant()
+    }
+    return $null
+}
+
+function Get-FileVersionFromName {
+    param([System.IO.FileInfo]$File)
+    $m = [regex]::Match($File.Name, "(?i)[\[\(]v([0-9]+)[\]\)]")
+    if ($m.Success) {
+        $v = 0
+        if ([int]::TryParse($m.Groups[1].Value, [ref]$v)) {
+            return $v
+        }
+    }
+    return $null
+}
+
+function Should-InstallFile {
+    param(
+        [System.IO.FileInfo]$File,
+        $CsvCatalog
+    )
+
+    if (-not $CsvCatalog -or -not $CsvCatalog.Available) {
+        return @{
+            Install = $true
+            Reason = "csv_unavailable"
+        }
+    }
+
+    $id = Get-PrimaryTitleId -File $File
+    if (-not $id) {
+        return @{
+            Install = $true
+            Reason = "no_id"
+        }
+    }
+
+    if (Is-UpdateLikeId -TitleId $id) {
+        $fileVersion = Get-FileVersionFromName -File $File
+        $baseId = Get-BaseIdFromUpdateId -TitleId $id
+        if ($CsvCatalog.ById.ContainsKey($id)) {
+            return @{
+                Install = $false
+                Reason = "update_id_present"
+            }
+        }
+        if ($baseId -and $CsvCatalog.ById.ContainsKey($baseId)) {
+            $entry = $CsvCatalog.ById[$baseId]
+            if ($fileVersion -ne $null) {
+                if ($entry.Version -ge $fileVersion) {
+                    return @{
+                        Install = $false
+                        Reason = "base_version_covers_update"
+                    }
+                }
+            } elseif ($entry.Version -gt 0) {
+                return @{
+                    Install = $false
+                    Reason = "base_has_nonzero_version"
+                }
+            }
+        }
+        return @{
+            Install = $true
+            Reason = "update_missing"
+        }
+    }
+
+    # Base app or DLC package IDs: exact ID in CSV means already installed.
+    if ($CsvCatalog.ById.ContainsKey($id)) {
+        return @{
+            Install = $false
+            Reason = "id_present"
+        }
+    }
+    return @{
+        Install = $true
+        Reason = "id_missing"
+    }
+}
+
+function Filter-NeededFiles {
+    param(
+        [System.IO.FileInfo[]]$Files,
+        $CsvCatalog
+    )
+
+    $needed = @()
+    $skipped = @()
+    foreach ($f in $Files) {
+        $decision = Should-InstallFile -File $f -CsvCatalog $CsvCatalog
+        if ($decision.Install) {
+            $needed += $f
+        } else {
+            $skipped += [pscustomobject]@{
+                Name = $f.Name
+                Reason = $decision.Reason
+            }
+        }
+    }
+    return @{
+        Needed = @($needed)
+        Skipped = @($skipped)
+    }
+}
+
+function Is-UpdateLikeId {
+    param([string]$TitleId)
+    if (-not $TitleId -or $TitleId.Length -ne 16) { return $false }
+    return $TitleId.EndsWith("800")
+}
+
+function Get-BaseIdFromUpdateId {
+    param([string]$TitleId)
+    if (-not (Is-UpdateLikeId -TitleId $TitleId)) { return $null }
+    try {
+        $v = [UInt64]::Parse($TitleId, [Globalization.NumberStyles]::HexNumber)
+        if ($v -lt 0x800) { return $null }
+        $base = $v - 0x800
+        return "{0:X16}" -f $base
+    } catch {
+        return $null
+    }
+}
+
+function Build-CsvCatalog {
+    param($InstalledGamesFolderNamespace)
+
+    function Parse-CsvToCatalog {
+        param([string]$Path)
+        $lines = Get-Content -LiteralPath $Path -ErrorAction SilentlyContinue
+        $byId = @{}
+        foreach ($line in $lines) {
+            $m = [regex]::Match($line, "^0x([0-9A-Fa-f]{16}),([0-9]+),\""(.*)\""")
+            if (-not $m.Success) { continue }
+            $id = $m.Groups[1].Value.ToUpperInvariant()
+            $version = 0
+            [void][int]::TryParse($m.Groups[2].Value, [ref]$version)
+            $name = $m.Groups[3].Value
+            $byId[$id] = @{
+                Version = $version
+                Name = $name
+                Raw = $line
+            }
+        }
+        return $byId
+    }
+
+    $workspaceCsv = Join-Path $PSScriptRoot "InstalledApplications.csv"
+    $csvCopyFlags = 1556 # SILENT + NOCONFIRMATION + NOERRORUI + NOCONFIRMMKDIR
+
+    $csvItem = $InstalledGamesFolderNamespace.Items() | Where-Object { $_.Name -eq "InstalledApplications.csv" } | Select-Object -First 1
+    if (-not $csvItem) {
+        if (Test-Path -LiteralPath $workspaceCsv) {
+            $cached = Parse-CsvToCatalog -Path $workspaceCsv
+            if ($cached.Keys.Count -gt 0) {
+                return @{
+                    Available = $true
+                    ById = $cached
+                    TempPath = $null
+                    TempDir = $null
+                    Source = "workspace_cache_no_switch_csv"
+                }
+            }
+        }
+        return @{
+            Available = $false
+            ById = @{}
+            TempPath = $null
+            TempDir = $null
+            Source = "not_found"
+        }
+    }
+
+    $tempDir = Join-Path $env:TEMP ("autodbi-csv-" + [guid]::NewGuid().ToString("N"))
+    New-Item -Path $tempDir -ItemType Directory -Force | Out-Null
+    $tempPath = Join-Path $tempDir "InstalledApplications.csv"
+
+    $shell = New-Object -ComObject Shell.Application
+    $dest = $shell.Namespace($tempDir)
+    try {
+        $dest.CopyHere($csvItem, $csvCopyFlags)
+    } catch {
+        return @{
+            Available = $false
+            ById = @{}
+            TempPath = $tempPath
+            TempDir = $tempDir
+            Source = "copy_error"
+        }
+    }
+
+    $ok = $false
+    for ($i = 0; $i -lt 60; $i++) {
+        Start-Sleep -Milliseconds 200
+        if (Test-Path -LiteralPath $tempPath) {
+            $ok = $true
+            break
+        }
+    }
+
+    if (-not $ok) {
+        if (Test-Path -LiteralPath $workspaceCsv) {
+            $cached = Parse-CsvToCatalog -Path $workspaceCsv
+            if ($cached.Keys.Count -gt 0) {
+                return @{
+                    Available = $true
+                    ById = $cached
+                    TempPath = $tempPath
+                    TempDir = $tempDir
+                    Source = "workspace_cache_copy_timeout"
+                }
+            }
+        }
+        return @{
+            Available = $false
+            ById = @{}
+            TempPath = $tempPath
+            TempDir = $tempDir
+            Source = "copy_timeout"
+        }
+    }
+    $byId = Parse-CsvToCatalog -Path $tempPath
+
+    # Always refresh local CSV from the current Switch-side CSV when available.
+    try {
+        Copy-Item -LiteralPath $tempPath -Destination $workspaceCsv -Force
+    } catch {
+        # Non-fatal: verification can still use the temp copy parsed above.
+    }
+
+    return @{
+        Available = $true
+        ById = $byId
+        TempPath = $tempPath
+        TempDir = $tempDir
+        Source = "mtp_copy_fresh"
+    }
+}
+
+function Cleanup-CsvCatalog {
+    param($Catalog)
+    if ($Catalog -and $Catalog.TempPath -and (Test-Path -LiteralPath $Catalog.TempPath)) {
+        Remove-Item -LiteralPath $Catalog.TempPath -Force -ErrorAction SilentlyContinue
+    }
+    if ($Catalog -and $Catalog.TempDir -and (Test-Path -LiteralPath $Catalog.TempDir)) {
+        Remove-Item -LiteralPath $Catalog.TempDir -Recurse -Force -ErrorAction SilentlyContinue
+    }
+}
+
+function Get-GameFolderSourceLabel {
+    param([System.IO.DirectoryInfo]$GameFolder)
+
+    $full = $GameFolder.FullName.ToLowerInvariant()
+    if ($full.StartsWith($InstalledRoot.ToLowerInvariant())) {
+        return "installed_dir"
+    }
+    if ($full.StartsWith($IncomingRoot.ToLowerInvariant())) {
+        return "incoming_dir"
+    }
+    return "other"
+}
+
 function Get-ShellContext {
+    param(
+        [switch]$RequireInstallFolder = $true
+    )
+
     $shell = New-Object -ComObject Shell.Application
     $thisPc = $shell.Namespace(17)
     if (-not $thisPc) {
@@ -188,13 +518,24 @@ function Get-ShellContext {
     }
 
     $installItem = $switchRoot.Items() | Where-Object { $_.Name -like $InstallFolderLike } | Select-Object -First 1
-    if (-not $installItem) {
+    $installFolder = $null
+    if ($installItem) {
+        $installFolder = $installItem.GetFolder
+    } elseif ($RequireInstallFolder) {
         throw "Switch install folder not found by pattern: $InstallFolderLike"
     }
-
-    $installFolder = $installItem.GetFolder
-    if (-not $installFolder) {
+    if ($RequireInstallFolder -and -not $installFolder) {
         throw "Could not open Switch install folder namespace."
+    }
+
+    $installedGamesItem = $switchRoot.Items() | Where-Object { $_.Name -like "*Installed games*" } | Select-Object -First 1
+    if (-not $installedGamesItem) {
+        throw "Could not find Installed games folder on Switch."
+    }
+
+    $installedGamesFolder = $installedGamesItem.GetFolder
+    if (-not $installedGamesFolder) {
+        throw "Could not open Installed games folder namespace."
     }
 
     return @{
@@ -202,6 +543,8 @@ function Get-ShellContext {
         SwitchItem = $switchItem
         InstallItem = $installItem
         InstallFolder = $installFolder
+        InstalledGamesItem = $installedGamesItem
+        InstalledGamesFolder = $installedGamesFolder
     }
 }
 
@@ -402,7 +745,8 @@ function Wait-ExplorerCopyCompletion {
         [Parameter(Mandatory = $true)]$BeforeHandles,
         [Parameter(Mandatory = $true)][string]$FileName,
         [int]$StartTimeoutSeconds = 30,
-        [int]$MaxMonitorSeconds = 7200
+        [int]$MaxMonitorSeconds = 7200,
+        [switch]$SuppressNoWindowWarning
     )
 
     $startedAt = Get-Date
@@ -420,37 +764,71 @@ function Wait-ExplorerCopyCompletion {
     }
 
     if (-not $activeHandle) {
-        Write-Log "[warn] copy window not detected quickly; fallback to estimated wait"
+        if (-not $SuppressNoWindowWarning) {
+            Write-Log "[warn] copy window not detected quickly; fallback to estimated wait"
+        }
         return $false
     }
 
     Write-Log "[ok] monitoring Explorer copy progress..."
     $monitorStart = Get-Date
-    $lastPrintedPct = -1
-    $lastHeartbeatSecond = -1
+    $lastDisplaySecond = -1
+    $spinner = @("|", "/", "-", "\")
+    $lastEta = ""
     while (((Get-Date) - $monitorStart).TotalSeconds -lt $MaxMonitorSeconds) {
+        $elapsed = [int]((Get-Date) - $monitorStart).TotalSeconds
         if (-not [Win32CopyMonitor]::IsWindow($activeHandle)) {
+            Write-Host ""
             Write-Log "[ok] Explorer copy window closed for: $FileName"
             return $true
         }
 
         $pct = [Win32CopyMonitor]::GetProgressPercent($activeHandle)
-        if ($pct -ne $null) {
-            if ($pct -ge ($lastPrintedPct + 5) -or $pct -eq 100 -or $lastPrintedPct -lt 0) {
-                Write-Log "[progress] $pct% - $FileName"
-                $lastPrintedPct = $pct
+        $etaText = ""
+        try {
+            $texts = [Win32CopyMonitor]::GetChildWindowTexts($activeHandle)
+            foreach ($t in $texts) {
+                if ($t -match '(?i)(remaining|left|restant|eta|time)' -or $t -match '(?i)\b\d+\s*(second|sec|minute|min|hour|hr)s?\b') {
+                    $etaText = $t
+                    break
+                }
             }
-        } else {
-            $elapsed = [int]((Get-Date) - $monitorStart).TotalSeconds
-            if ($elapsed -ne 0 -and ($elapsed % 10 -eq 0) -and $elapsed -ne $lastHeartbeatSecond) {
-                Write-Log "[wait] copy in progress... (${elapsed}s)"
-                $lastHeartbeatSecond = $elapsed
+            if (-not $etaText) {
+                $titleText = [Win32CopyMonitor]::WindowText($activeHandle)
+                if ($titleText -match '(?i)(remaining|left|restant|eta|time)') {
+                    $etaText = $titleText
+                }
             }
+        } catch {
+            $etaText = ""
+        }
+
+        $etaSuffix = ""
+        if ($etaText) {
+            $etaSuffix = " | ETA: $etaText"
+            $lastEta = $etaText
+        } elseif ($lastEta) {
+            $etaSuffix = " | ETA: $lastEta"
+        }
+
+        if ($elapsed -ne $lastDisplaySecond) {
+            if ($pct -ne $null) {
+                $barLen = 20
+                $filled = [Math]::Min($barLen, [Math]::Max(0, [int]([Math]::Floor($pct / 100.0 * $barLen))))
+                $bar = ("#" * $filled) + ("-" * ($barLen - $filled))
+                $line = "[progress] [$bar] $pct% ${elapsed}s - $FileName$etaSuffix"
+            } else {
+                $spin = $spinner[$elapsed % $spinner.Length]
+                $line = "[progress] [$spin] ${elapsed}s - $FileName$etaSuffix"
+            }
+            Write-Host ("`r" + $line.PadRight(120)) -NoNewline
+            $lastDisplaySecond = $elapsed
         }
 
         Start-Sleep -Seconds 1
     }
 
+    Write-Host ""
     Write-Log "[warn] explorer monitor timeout reached; fallback to estimated wait"
     return $false
 }
@@ -465,22 +843,419 @@ function Ensure-PathExists {
     }
 }
 
+function Get-UniquePath {
+    param([Parameter(Mandatory = $true)][string]$DesiredPath)
+
+    if (-not (Test-Path -LiteralPath $DesiredPath)) {
+        return $DesiredPath
+    }
+
+    $dir = Split-Path -Path $DesiredPath -Parent
+    $name = [System.IO.Path]::GetFileNameWithoutExtension($DesiredPath)
+    $ext = [System.IO.Path]::GetExtension($DesiredPath)
+    $n = 1
+    while ($true) {
+        $candidate = Join-Path $dir ($name + "__dup" + $n + $ext)
+        if (-not (Test-Path -LiteralPath $candidate)) {
+            return $candidate
+        }
+        $n++
+    }
+}
+
+function Merge-DirectoryIntoTarget {
+    param(
+        [Parameter(Mandatory = $true)][string]$SourceDir,
+        [Parameter(Mandatory = $true)][string]$TargetDir
+    )
+
+    $sourceFiles = @(Get-ChildItem -LiteralPath $SourceDir -File -Recurse -ErrorAction SilentlyContinue)
+    foreach ($src in $sourceFiles) {
+        $relative = $src.FullName.Substring($SourceDir.Length).TrimStart("\")
+        $dest = Join-Path $TargetDir $relative
+        $destParent = Split-Path -Path $dest -Parent
+        if (-not (Test-Path -LiteralPath $destParent)) {
+            if ($DryRun) {
+                Write-Log "[dry-run] would create subfolder: $destParent"
+            } else {
+                New-Item -Path $destParent -ItemType Directory -Force | Out-Null
+            }
+        }
+
+        if (-not (Test-Path -LiteralPath $dest)) {
+            if ($DryRun) {
+                Write-Log "[dry-run] would move file '$($src.FullName)' -> '$dest'"
+            } else {
+                Move-Item -LiteralPath $src.FullName -Destination $dest
+            }
+            continue
+        }
+
+        $destInfo = Get-Item -LiteralPath $dest
+        if ($destInfo.Length -eq $src.Length) {
+            # Same-size duplicate: keep existing target and drop source duplicate.
+            if ($DryRun) {
+                Write-Log "[dry-run] would drop duplicate source file: $($src.FullName)"
+            } else {
+                Remove-Item -LiteralPath $src.FullName -Force
+            }
+            continue
+        }
+
+        # Collision with different content/size: keep both by renaming moved source file.
+        $alt = Get-UniquePath -DesiredPath $dest
+        if ($DryRun) {
+            Write-Log "[dry-run] would move conflicting file '$($src.FullName)' -> '$alt'"
+        } else {
+            Move-Item -LiteralPath $src.FullName -Destination $alt
+        }
+    }
+
+    if ($DryRun) {
+        Write-Log "[dry-run] would remove emptied source folder: $SourceDir"
+        return
+    }
+
+    # Remove empty directories from deepest to shallowest.
+    $dirs = @(Get-ChildItem -LiteralPath $SourceDir -Directory -Recurse -ErrorAction SilentlyContinue | Sort-Object FullName -Descending)
+    foreach ($d in $dirs) {
+        try { Remove-Item -LiteralPath $d.FullName -Force } catch {}
+    }
+    try { Remove-Item -LiteralPath $SourceDir -Force } catch {}
+}
+
 function Move-GameFolderToInstalled {
     param([System.IO.DirectoryInfo]$GameFolder)
 
     $target = Join-Path $InstalledRoot $GameFolder.Name
-    if (Test-Path -LiteralPath $target) {
-        $suffix = [DateTimeOffset]::UtcNow.ToUnixTimeSeconds()
-        $target = Join-Path $InstalledRoot "$($GameFolder.Name)__${suffix}"
-    }
-
-    if ($DryRun) {
-        Write-Log "[dry-run] move '$($GameFolder.FullName)' -> '$target'"
+    if (-not (Test-Path -LiteralPath $target)) {
+        if ($DryRun) {
+            Write-Log "[dry-run] move '$($GameFolder.FullName)' -> '$target'"
+            return
+        }
+        Move-Item -LiteralPath $GameFolder.FullName -Destination $target
+        Write-Log "[done] moved to installed: $target"
         return
     }
 
-    Move-Item -LiteralPath $GameFolder.FullName -Destination $target
-    Write-Log "[done] moved to installed: $target"
+    Write-Log "[merge] target already exists, merging into canonical folder: $target"
+    Merge-DirectoryIntoTarget -SourceDir $GameFolder.FullName -TargetDir $target
+    Write-Log "[done] merged into installed: $target"
+}
+
+function Verify-GameInstalled {
+    param(
+        [Parameter(Mandatory = $true)]$InstalledGamesFolderNamespace,
+        [Parameter(Mandatory = $true)][string]$GameName,
+        [Parameter(Mandatory = $true)][int]$TimeoutSeconds
+    )
+
+    $targetNorm = Normalize-Name -Text $GameName
+    $start = Get-Date
+    $lastLogSecond = -1
+
+    while (((Get-Date) - $start).TotalSeconds -lt $TimeoutSeconds) {
+        $items = $InstalledGamesFolderNamespace.Items()
+        foreach ($item in $items) {
+            $name = $item.Name
+            if (-not $name) { continue }
+            $norm = Normalize-Name -Text $name
+            if (-not $norm) { continue }
+            if ($norm.Contains($targetNorm) -or $targetNorm.Contains($norm)) {
+                return @{
+                    Verified = $true
+                    MatchedName = $name
+                }
+            }
+        }
+
+        $elapsed = [int]((Get-Date) - $start).TotalSeconds
+        if ($elapsed -ne 0 -and ($elapsed % 10 -eq 0) -and $elapsed -ne $lastLogSecond) {
+            Write-Log "[wait] install verify pending for '$GameName' (${elapsed}s)"
+            $lastLogSecond = $elapsed
+        }
+        Start-Sleep -Seconds $PollSeconds
+    }
+
+    return @{
+        Verified = $false
+        MatchedName = $null
+    }
+}
+
+function Resolve-VerifyTargets {
+    $targets = @()
+    $seen = @{}
+
+    if ($VerifyGames -and $VerifyGames.Count -gt 0) {
+        $allCandidates = @()
+        $allCandidates += @(Get-ChildItem -LiteralPath $InstalledRoot -Directory -ErrorAction SilentlyContinue)
+        $allCandidates += @(Get-ChildItem -LiteralPath $IncomingRoot -Directory -ErrorAction SilentlyContinue)
+
+        foreach ($wanted in $VerifyGames) {
+            $wantedNorm = Normalize-Name -Text $wanted
+            foreach ($dir in $allCandidates) {
+                $dn = Normalize-Name -Text $dir.Name
+                if (-not $dn) { continue }
+                if ($dn.Contains($wantedNorm) -or $wantedNorm.Contains($dn)) {
+                    if (-not $seen.ContainsKey($dir.FullName)) {
+                        $seen[$dir.FullName] = $true
+                        $targets += $dir
+                    }
+                }
+            }
+        }
+        return @($targets | Sort-Object Name)
+    }
+
+    return @(
+        Get-ChildItem -LiteralPath $InstalledRoot -Directory -ErrorAction SilentlyContinue |
+            Sort-Object Name
+    )
+}
+
+function Invoke-VerifyOnly {
+    param(
+        [switch]$Quiet
+    )
+
+    Write-Log "[verify] quick verify mode enabled"
+    $ctx = Get-ShellContext -RequireInstallFolder:$false
+    Write-Log "[ok] Switch detected: $($ctx.SwitchItem.Name)"
+
+    $installedEntries = @()
+    if ($ctx.InstalledGamesFolder) {
+        $installedEntries = @(
+            $ctx.InstalledGamesFolder.Items() |
+                Where-Object {
+                    $_.Name -and
+                    $_.Name -ne "InstalledApplications.csv" -and
+                    $_.Name -notlike "*.nsp" -and
+                    $_.Name -notlike "*.xci" -and
+                    $_.Name -notlike "*.xcz" -and
+                    $_.Name -notlike "*.nsz"
+                } |
+                Select-Object -ExpandProperty Name
+        )
+    }
+
+    $csvCatalog = Build-CsvCatalog -InstalledGamesFolderNamespace $ctx.InstalledGamesFolder
+    if (-not $Quiet) {
+        if ($csvCatalog.Available) {
+            Write-Log "[verify] CSV catalog loaded: $($csvCatalog.ById.Keys.Count) entries ($($csvCatalog.Source))"
+        } else {
+            Write-Log "[warn] CSV catalog unavailable ($($csvCatalog.Source)); using name-based verify only"
+        }
+    }
+
+    $pendingEntries = @()
+    if ($ctx.InstallFolder) {
+        $pendingEntries = @(
+            $ctx.InstallFolder.Items() |
+                Where-Object { $_.Name } |
+                Select-Object -ExpandProperty Name
+        )
+    }
+
+    $targets = @(Resolve-VerifyTargets)
+    if (-not $targets -or $targets.Count -eq 0) {
+        Write-Log "[verify] no target folders found for verification."
+        Cleanup-CsvCatalog -Catalog $csvCatalog
+        return 0
+    }
+
+    $rows = @()
+    foreach ($folder in $targets) {
+        $files = @(Get-GameFiles -GameFolder $folder)
+        $ids = @(Get-TitleIdsFromFiles -Files $files)
+        $folderNorm = Normalize-Name -Text $folder.Name
+
+        $installedMatch = $false
+        foreach ($name in $installedEntries) {
+            $n = Normalize-Name -Text $name
+            if (-not $n) { continue }
+            if ($n.Contains($folderNorm) -or $folderNorm.Contains($n)) {
+                $installedMatch = $true
+                break
+            }
+        }
+
+        $pendingMatch = $false
+        foreach ($p in $pendingEntries) {
+            $pn = Normalize-Name -Text $p
+            if ($pn.Contains($folderNorm) -or $folderNorm.Contains($pn)) {
+                $pendingMatch = $true
+                break
+            }
+            foreach ($id in $ids) {
+                if ($p.ToUpperInvariant().Contains($id)) {
+                    $pendingMatch = $true
+                    break
+                }
+            }
+            if ($pendingMatch) { break }
+        }
+
+        $missingIds = @()
+        $presentIds = @()
+        if ($csvCatalog.Available -and $ids.Count -gt 0) {
+            foreach ($id in $ids) {
+                $has = $csvCatalog.ById.ContainsKey($id)
+                if (-not $has -and (Is-UpdateLikeId -TitleId $id)) {
+                    $baseId = Get-BaseIdFromUpdateId -TitleId $id
+                    if ($baseId -and $csvCatalog.ById.ContainsKey($baseId)) {
+                        $baseEntry = $csvCatalog.ById[$baseId]
+                        if ($baseEntry.Version -gt 0) {
+                            $has = $true
+                        }
+                    }
+                }
+                if ($has) {
+                    $presentIds += $id
+                } else {
+                    $missingIds += $id
+                }
+            }
+        }
+
+        $status = "missing_on_switch"
+        if ($csvCatalog.Available) {
+            if ($missingIds.Count -eq 0 -and $ids.Count -gt 0) {
+                $status = "installed"
+            } elseif ($pendingMatch) {
+                $status = "pending_sd_install"
+            } elseif ($installedMatch -and $ids.Count -eq 0) {
+                $status = "installed"
+            }
+        } else {
+            if ($installedMatch) {
+                $status = "installed"
+            } elseif ($pendingMatch) {
+                $status = "pending_sd_install"
+            }
+        }
+
+        $rows += [pscustomobject]@{
+            Game = $folder.Name
+            Source = Get-GameFolderSourceLabel -GameFolder $folder
+            Packages = $files.Count
+            TitleIds = ($ids -join ",")
+            MissingIds = ($missingIds -join ",")
+            MissingIdList = @($missingIds)
+            Status = $status
+        }
+    }
+
+    $missing = @($rows | Where-Object { $_.Status -eq "missing_on_switch" })
+    $pending = @($rows | Where-Object { $_.Status -eq "pending_sd_install" })
+    $installed = @($rows | Where-Object { $_.Status -eq "installed" })
+    if (-not $Quiet) {
+        Write-Log ""
+        Write-Log "[verify] results:"
+        $rows | Sort-Object Game | Format-Table -AutoSize
+        Write-Log ""
+        Write-Log "[verify] summary: installed=$($installed.Count), pending=$($pending.Count), missing=$($missing.Count)"
+
+        if ($missing.Count -gt 0) {
+            Write-Log "[verify] missing titles:"
+            $missing | Sort-Object Game | ForEach-Object {
+                $line = "  - " + $_.Game
+                if ($_.MissingIds) {
+                    $line += " (missing IDs: " + $_.MissingIds + ")"
+                }
+                Write-Log $line
+            }
+        }
+    }
+
+    Cleanup-CsvCatalog -Catalog $csvCatalog
+    return @{
+        Rows = $rows
+        Installed = $installed
+        Pending = $pending
+        Missing = $missing
+    }
+}
+
+function Requeue-MissingFromInstalled {
+    param($MissingRows)
+
+    Ensure-PathExists -Path $IncomingRoot -Label "Incoming root"
+    Ensure-PathExists -Path $InstalledRoot -Label "Installed root"
+
+    $moved = 0
+    $seenGames = @{}
+    foreach ($row in $MissingRows) {
+        $game = [string]$row.Game
+        $gameKey = Normalize-Name -Text $game
+        if ($seenGames.ContainsKey($gameKey)) {
+            continue
+        }
+        $seenGames[$gameKey] = $true
+
+        $candidate = Join-Path $InstalledRoot $game
+        if (-not (Test-Path -LiteralPath $candidate)) {
+            Write-Log "[warn] missing game folder not found in installed root: $game"
+            continue
+        }
+
+        $missingIds = @()
+        if ($row.PSObject.Properties.Name -contains "MissingIdList") {
+            $missingIds = @($row.MissingIdList)
+        }
+
+        $destRoot = Join-Path $IncomingRoot $game
+        if (-not (Test-Path -LiteralPath $destRoot)) {
+            if ($DryRun) {
+                Write-Log "[dry-run] would create incoming folder: $destRoot"
+            } else {
+                New-Item -Path $destRoot -ItemType Directory -Force | Out-Null
+            }
+        }
+
+        $files = @(Get-GameFiles -GameFolder (Get-Item -LiteralPath $candidate))
+        if (-not $files -or $files.Count -eq 0) {
+            Write-Log "[warn] no package files found under installed folder: $game"
+            continue
+        }
+
+        $queuedThisGame = 0
+        foreach ($file in $files) {
+            $fid = Get-PrimaryTitleId -File $file
+            if (-not $fid) { continue }
+            if ($missingIds.Count -gt 0 -and -not ($missingIds -contains $fid)) {
+                continue
+            }
+
+            $rel = $file.FullName.Substring($candidate.Length).TrimStart("\")
+            $destFile = Join-Path $destRoot $rel
+            $destDir = Split-Path -Path $destFile -Parent
+            if (-not (Test-Path -LiteralPath $destDir)) {
+                if ($DryRun) {
+                    Write-Log "[dry-run] would create subfolder: $destDir"
+                } else {
+                    New-Item -Path $destDir -ItemType Directory -Force | Out-Null
+                }
+            }
+
+            if ($DryRun) {
+                Write-Log "[dry-run] would move missing package: '$($file.FullName)' -> '$destFile'"
+            } else {
+                Write-Log "[requeue] moving missing package: $($file.Name)"
+                Move-Item -LiteralPath $file.FullName -Destination $destFile -Force
+                Write-Log "[requeue] moved missing package: $($file.Name)"
+            }
+            $queuedThisGame++
+            $moved++
+        }
+
+        if ($queuedThisGame -eq 0) {
+            Write-Log "[warn] no matching missing package files found to queue for: $game"
+        } else {
+            Write-Log "[requeue] moved $queuedThisGame missing package(s) to incoming for: $game"
+        }
+    }
+    Write-Log "[requeue] total missing package files moved to incoming: $moved"
 }
 
 function Copy-FileToMtp {
@@ -525,10 +1300,29 @@ function Copy-FileToMtp {
     }
 
     if (-not $DisableExplorerProgressMonitor) {
-        $monitored = Wait-ExplorerCopyCompletion -BeforeHandles $explorerBefore -FileName $File.Name
+        $smallBytes = [int64]$SmallPackageFastPathMb * 1024 * 1024
+        $isSmall = $File.Length -le $smallBytes
+        $startTimeout = if ($isSmall) { 3 } else { 30 }
+        $monitored = Wait-ExplorerCopyCompletion `
+            -BeforeHandles $explorerBefore `
+            -FileName $File.Name `
+            -StartTimeoutSeconds $startTimeout `
+            -SuppressNoWindowWarning:$isSmall
         if ($monitored) {
             return
         }
+    }
+
+    $smallBytes = [int64]$SmallPackageFastPathMb * 1024 * 1024
+    if ($File.Length -le $smallBytes) {
+        Write-Log "[fast] small package fallback: assuming queued without long wait"
+        if ($SmallPackageFallbackWaitSeconds -gt 0) {
+            $waitMs = [int][Math]::Round($SmallPackageFallbackWaitSeconds * 1000.0)
+            if ($waitMs -gt 0) {
+                Start-Sleep -Milliseconds $waitMs
+            }
+        }
+        return
     }
 
     if (-not $UseMtpObservation) {
@@ -566,10 +1360,17 @@ function Process-Queue {
     $ctx = Get-ShellContext
     Write-Log "[ok] Switch detected: $($ctx.SwitchItem.Name)"
     Write-Log "[ok] Install target: $($ctx.InstallItem.Name)"
+    $csvCatalog = Build-CsvCatalog -InstalledGamesFolderNamespace $ctx.InstalledGamesFolder
+    if ($csvCatalog.Available) {
+        Write-Log "[ok] CSV install catalog loaded: $($csvCatalog.ById.Keys.Count) entries ($($csvCatalog.Source))"
+    } else {
+        Write-Log "[warn] CSV install catalog unavailable ($($csvCatalog.Source)); package-level skip disabled"
+    }
 
     $gameFolders = @(Get-ChildItem -LiteralPath $IncomingRoot -Directory | Sort-Object Name)
     if (-not $gameFolders -or $gameFolders.Length -eq 0) {
         Write-Log "[idle] no game folders in incoming"
+        Cleanup-CsvCatalog -Catalog $csvCatalog
         return $false
     }
 
@@ -580,10 +1381,21 @@ function Process-Queue {
         Write-Log ""
         Write-Log "[game] $gameIndex/$totalGames -> $($gameFolder.Name)"
 
-        $allFiles = @(Get-ChildItem -LiteralPath $gameFolder.FullName -File | Where-Object { Test-GameFile -File $_ } | Sort-Object Name)
+        $allFiles = @(Get-GameFiles -GameFolder $gameFolder)
         if (-not $allFiles -or $allFiles.Length -eq 0) {
             Write-Log "[skip] no NSP/NSZ/XCI/XCZ files in folder"
-            Move-GameFolderToInstalled -GameFolder $gameFolder
+            Write-Log "[skip] folder stays in incoming because no install packages were found"
+            continue
+        }
+
+        $filtered = Filter-NeededFiles -Files $allFiles -CsvCatalog $csvCatalog
+        $allFiles = @($filtered.Needed)
+        $skipped = @($filtered.Skipped)
+        if ($skipped.Count -gt 0) {
+            Write-Log "[plan] skipped already-installed packages: $($skipped.Count)"
+        }
+        if (-not $allFiles -or $allFiles.Length -eq 0) {
+            Write-Log "[skip] all package IDs already appear installed for this game"
             continue
         }
 
@@ -593,7 +1405,8 @@ function Process-Queue {
         foreach ($f in $ordered) {
             $i++
             $sizeGb = [Math]::Round($f.Length / 1GB, 2)
-            Write-Log "  $i. $($f.Name) (${sizeGb} GB)"
+            $rel = $f.FullName.Substring($gameFolder.FullName.Length).TrimStart("\")
+            Write-Log "  $i. $rel (${sizeGb} GB)"
         }
 
         $fileIndex = 0
@@ -604,8 +1417,28 @@ function Process-Queue {
             Copy-FileToMtp -File $file -InstallFolderNamespace $ctx.InstallFolder
         }
 
-        Move-GameFolderToInstalled -GameFolder $gameFolder
+        if ($SkipInstallVerification) {
+            Write-Log "[warn] install verification skipped by flag"
+            Move-GameFolderToInstalled -GameFolder $gameFolder
+            continue
+        }
+
+        $ctx = Get-ShellContext
+        Write-Log "[verify] checking Switch Installed games for '$($gameFolder.Name)'..."
+        $verify = Verify-GameInstalled `
+            -InstalledGamesFolderNamespace $ctx.InstalledGamesFolder `
+            -GameName $gameFolder.Name `
+            -TimeoutSeconds $InstallVerifyTimeoutSeconds
+
+        if ($verify.Verified) {
+            Write-Log "[ok] verified install by entry: $($verify.MatchedName)"
+            Move-GameFolderToInstalled -GameFolder $gameFolder
+        } else {
+            Write-Log "[warn] verification failed for '$($gameFolder.Name)'; leaving folder in incoming for retry/manual check"
+        }
     }
+
+    Cleanup-CsvCatalog -Catalog $csvCatalog
 
     return $true
 }
@@ -623,9 +1456,38 @@ Write-Log "  Explorer progress monitor: $(-not $DisableExplorerProgressMonitor)"
 Write-Log "  Use MTP observation: $UseMtpObservation"
 Write-Log "  Estimated transfer Mbps: $EstimatedTransferMbps"
 Write-Log "  Post-copy buffer sec: $PostCopyBufferSeconds"
+Write-Log "  Small package fast-path MB: $SmallPackageFastPathMb"
+Write-Log "  Small package fallback wait sec: $SmallPackageFallbackWaitSeconds"
+Write-Log "  Recursive package scan: $(-not $NoRecursePackages)"
+Write-Log "  Install verification: $(-not $SkipInstallVerification)"
+Write-Log "  Install verify timeout sec: $InstallVerifyTimeoutSeconds"
+Write-Log "  Verify only mode: $VerifyOnly"
+Write-Log "  Requeue missing mode: $RequeueMissing"
+if ($VerifyGames -and $VerifyGames.Count -gt 0) {
+    Write-Log "  Verify games filter: $($VerifyGames -join ', ')"
+}
 Write-Log "  Wait consume: $(-not $NoWaitConsume)"
 Write-Log "  Loop mode: $Loop"
 Write-Log "  Dry run: $DryRun"
+
+if ($VerifyOnly) {
+    [void](Invoke-VerifyOnly)
+    Write-Log "[done] verify complete"
+    exit 0
+}
+
+if ($RequeueMissing) {
+    $report = Invoke-VerifyOnly -Quiet
+    $missingRows = @($report.Missing)
+    Write-Log "[requeue] verify summary before requeue: installed=$($report.Installed.Count), pending=$($report.Pending.Count), missing=$($missingRows.Count)"
+    if ($missingRows.Count -gt 0) {
+        Write-Log "[requeue] missing games:"
+        $missingRows | Sort-Object Game | ForEach-Object { Write-Log ("  - " + $_.Game) }
+        Requeue-MissingFromInstalled -MissingRows $missingRows
+    } else {
+        Write-Log "[requeue] nothing to move; no missing games."
+    }
+}
 
 do {
     try {
