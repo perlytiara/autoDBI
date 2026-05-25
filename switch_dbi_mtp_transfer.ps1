@@ -18,6 +18,9 @@ param(
     [int]$InstallVerifyTimeoutSeconds = 180,
     [switch]$DeferInstallVerification,
     [int]$DeferVerifySettleSeconds = 15,
+    [int]$CopyStallTimeoutSeconds = 600,
+    [int]$FilesystemRetryCount = 6,
+    [int]$FilesystemRetryDelaySeconds = 5,
     [switch]$VerifyOnly,
     [switch]$RequeueMissing,
     [string[]]$VerifyGames,
@@ -207,13 +210,59 @@ function Normalize-Name {
     return (($sb.ToString().ToLowerInvariant()) -replace "[^a-z0-9]", "")
 }
 
+function Invoke-FilesystemRetry {
+    param(
+        [Parameter(Mandatory = $true)][scriptblock]$Action,
+        [string]$Label = "filesystem operation"
+    )
+    $attempt = 0
+    while ($true) {
+        $attempt++
+        try {
+            return & $Action
+        } catch [System.IO.IOException] {
+            $msg = $_.Exception.Message
+            if ($attempt -ge $FilesystemRetryCount) {
+                Write-Log "[error] $Label failed after $attempt attempts: $msg"
+                Write-Log "[hint] check that the source HDD is awake and connected (USB power saving / selective suspend can spin the drive down during long MTP copies)"
+                throw
+            }
+            $delay = $FilesystemRetryDelaySeconds
+            Write-Log "[retry] $Label hit IO error ('$msg'); waiting ${delay}s then retrying (attempt $attempt/$FilesystemRetryCount)"
+            Start-Sleep -Seconds $delay
+        } catch [System.UnauthorizedAccessException] {
+            if ($attempt -ge 2) { throw }
+            Start-Sleep -Seconds 1
+        }
+    }
+}
+
+function Wait-PathReady {
+    param([Parameter(Mandatory = $true)][string]$Path, [int]$TimeoutSeconds = 60)
+    $deadline = (Get-Date).AddSeconds($TimeoutSeconds)
+    while ((Get-Date) -lt $deadline) {
+        try {
+            if (Test-Path -LiteralPath $Path) {
+                [void](Get-ChildItem -LiteralPath $Path -Force -ErrorAction Stop | Select-Object -First 1)
+                return $true
+            }
+        } catch {
+            Start-Sleep -Seconds 2
+            continue
+        }
+        Start-Sleep -Seconds 2
+    }
+    return $false
+}
+
 function Get-GameFiles {
     param([System.IO.DirectoryInfo]$GameFolder)
-    $searchOption = if ($NoRecursePackages) { "-File" } else { "-File -Recurse" }
-    if ($NoRecursePackages) {
-        return @(Get-ChildItem -LiteralPath $GameFolder.FullName -File | Where-Object { Test-GameFile -File $_ } | Sort-Object FullName)
+    return Invoke-FilesystemRetry -Label "enumerate '$($GameFolder.Name)'" -Action {
+        if ($NoRecursePackages) {
+            return @(Get-ChildItem -LiteralPath $GameFolder.FullName -File -ErrorAction Stop | Where-Object { Test-GameFile -File $_ } | Sort-Object FullName)
+        }
+        return @(Get-ChildItem -LiteralPath $GameFolder.FullName -File -Recurse -ErrorAction Stop | Where-Object { Test-GameFile -File $_ } | Sort-Object FullName)
     }
-    return @(Get-ChildItem -LiteralPath $GameFolder.FullName -File -Recurse | Where-Object { Test-GameFile -File $_ } | Sort-Object FullName)
 }
 
 function Get-TitleIdsFromFiles {
@@ -777,6 +826,10 @@ function Wait-ExplorerCopyCompletion {
     $lastDisplaySecond = -1
     $spinner = @("|", "/", "-", "\")
     $lastEta = ""
+    $lastProgressChangeAt = Get-Date
+    $lastFingerprint = $null
+    $stallSeconds = $CopyStallTimeoutSeconds
+    if ($stallSeconds -lt 60) { $stallSeconds = 60 }
     while (((Get-Date) - $monitorStart).TotalSeconds -lt $MaxMonitorSeconds) {
         $elapsed = [int]((Get-Date) - $monitorStart).TotalSeconds
         if (-not [Win32CopyMonitor]::IsWindow($activeHandle)) {
@@ -813,17 +866,33 @@ function Wait-ExplorerCopyCompletion {
             $etaSuffix = " | ETA: $lastEta"
         }
 
+        $fingerprint = "$pct|$etaText"
+        if ($fingerprint -ne $lastFingerprint) {
+            $lastFingerprint = $fingerprint
+            $lastProgressChangeAt = Get-Date
+        }
+
+        $sinceProgress = [int]((Get-Date) - $lastProgressChangeAt).TotalSeconds
+        if ($elapsed -ge 60 -and $sinceProgress -ge $stallSeconds) {
+            Write-Host ""
+            Write-Log "[warn] copy appears stalled (no Explorer progress for ${sinceProgress}s on '$FileName'); aborting wait and continuing"
+            Write-Log "[hint] common causes: DBI's MTP buffer full from prior queue, USB HDD spun down, or USB selective suspend"
+            return $false
+        }
+
         if ($elapsed -ne $lastDisplaySecond) {
             if ($pct -ne $null) {
                 $barLen = 20
                 $filled = [Math]::Min($barLen, [Math]::Max(0, [int]([Math]::Floor($pct / 100.0 * $barLen))))
                 $bar = ("#" * $filled) + ("-" * ($barLen - $filled))
-                $line = "[progress] [$bar] $pct% ${elapsed}s - $FileName$etaSuffix"
+                $stallTag = if ($sinceProgress -ge 30) { " | stalled ${sinceProgress}s" } else { "" }
+                $line = "[progress] [$bar] $pct% ${elapsed}s - $FileName$etaSuffix$stallTag"
             } else {
                 $spin = $spinner[$elapsed % $spinner.Length]
-                $line = "[progress] [$spin] ${elapsed}s - $FileName$etaSuffix"
+                $stallTag = if ($sinceProgress -ge 30) { " | stalled ${sinceProgress}s" } else { "" }
+                $line = "[progress] [$spin] ${elapsed}s - $FileName$etaSuffix$stallTag"
             }
-            Write-Host ("`r" + $line.PadRight(120)) -NoNewline
+            Write-Host ("`r" + $line.PadRight(140)) -NoNewline
             $lastDisplaySecond = $elapsed
         }
 
@@ -1369,7 +1438,17 @@ function Process-Queue {
         Write-Log "[warn] CSV install catalog unavailable ($($csvCatalog.Source)); package-level skip disabled"
     }
 
-    $gameFolders = @(Get-ChildItem -LiteralPath $IncomingRoot -Directory | Sort-Object Name)
+    if (-not (Wait-PathReady -Path $IncomingRoot -TimeoutSeconds 30)) {
+        Write-Log "[warn] Incoming root '$IncomingRoot' is not ready (device unresponsive). Waiting up to 60s more..."
+        if (-not (Wait-PathReady -Path $IncomingRoot -TimeoutSeconds 60)) {
+            Write-Log "[error] Incoming root still not ready; aborting queue processing"
+            Cleanup-CsvCatalog -Catalog $csvCatalog
+            return $false
+        }
+    }
+    $gameFolders = @(Invoke-FilesystemRetry -Label "list incoming folders" -Action {
+        Get-ChildItem -LiteralPath $IncomingRoot -Directory -ErrorAction Stop | Sort-Object Name
+    })
     if (-not $gameFolders -or $gameFolders.Length -eq 0) {
         Write-Log "[idle] no game folders in incoming"
         Cleanup-CsvCatalog -Catalog $csvCatalog
@@ -1537,6 +1616,8 @@ Write-Log "  Install verification: $(-not $SkipInstallVerification)"
 Write-Log "  Install verify timeout sec: $InstallVerifyTimeoutSeconds"
 Write-Log "  Defer install verification: $DeferInstallVerification"
 Write-Log "  Defer verify settle sec: $DeferVerifySettleSeconds"
+Write-Log "  Copy stall timeout sec: $CopyStallTimeoutSeconds"
+Write-Log "  Filesystem retry: $FilesystemRetryCount x $FilesystemRetryDelaySeconds`s"
 Write-Log "  Verify only mode: $VerifyOnly"
 Write-Log "  Requeue missing mode: $RequeueMissing"
 if ($VerifyGames -and $VerifyGames.Count -gt 0) {

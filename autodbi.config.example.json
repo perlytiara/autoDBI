@@ -18,5 +18,8 @@
   "post_copy_buffer_seconds": 20,
   "disable_auto_requeue_on_default": false,
   "defer_install_verification": true,
-  "defer_verify_settle_seconds": 15
+  "defer_verify_settle_seconds": 15,
+  "copy_stall_timeout_seconds": 600,
+  "filesystem_retry_count": 6,
+  "filesystem_retry_delay_seconds": 5
 }

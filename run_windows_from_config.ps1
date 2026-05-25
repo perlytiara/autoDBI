@@ -51,6 +51,16 @@ if ($config.PSObject.Properties.Name -contains "defer_verify_settle_seconds") {
     $params.DeferVerifySettleSeconds = [int]$config.defer_verify_settle_seconds
 }
 
+if ($config.PSObject.Properties.Name -contains "copy_stall_timeout_seconds") {
+    $params.CopyStallTimeoutSeconds = [int]$config.copy_stall_timeout_seconds
+}
+if ($config.PSObject.Properties.Name -contains "filesystem_retry_count") {
+    $params.FilesystemRetryCount = [int]$config.filesystem_retry_count
+}
+if ($config.PSObject.Properties.Name -contains "filesystem_retry_delay_seconds") {
+    $params.FilesystemRetryDelaySeconds = [int]$config.filesystem_retry_delay_seconds
+}
+
 if ($VerifyOnly) { $params.VerifyOnly = $true }
 if ($RequeueMissing) { $params.RequeueMissing = $true }
 if ($VerifyGames -and $VerifyGames.Count -gt 0) { $params.VerifyGames = $VerifyGames }

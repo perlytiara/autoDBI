@@ -280,6 +280,9 @@ F:\SWITCH GAMES\
 | `disable_auto_requeue_on_default` | Default run skips auto-requeue | `false` |
 | `defer_install_verification` | Skip per-game polling; verify once at the end via CSV | `true` |
 | `defer_verify_settle_seconds` | Wait before final CSV refresh so DBI can drain | `15` |
+| `copy_stall_timeout_seconds` | Abort Explorer wait if no progress for this long | `600` |
+| `filesystem_retry_count` | Retries for `device not ready` / transient IO errors | `6` |
+| `filesystem_retry_delay_seconds` | Wait between filesystem retries | `5` |
 
 See [`autodbi.config.example.json`](autodbi.config.example.json) for the full template.
 
@@ -362,6 +365,8 @@ If you improve macOS MTP support, document tested OS version, cable, and tools i
 | --- | --- |
 | Per-game verify takes 30–100s+ | Deferred verify is on by default — verifies all games once at the end via CSV. Disable with `defer_install_verification: false` only if you want the old per-game polling |
 | Copy hangs after `[copy]` | Ensure Explorer copy dialog is not blocked; or set `disable_explorer_progress_monitor` to `true` |
+| `[warn] copy appears stalled` | DBI's MTP buffer is full from prior items, or USB HDD spun down. Wait, or restart DBI and rerun (it will requeue only missing packages) |
+| `Get-ChildItem : The device is not ready` | USB HDD is asleep / unmounted. Script now retries automatically; if it still fails, disable USB selective suspend (`powercfg /change disk-timeout-ac 0`) or use a powered USB hub |
 | MTP path not found | Reconnect USB, reopen DBI MTP, confirm `Switch*` and `*SD Card install*` in Explorer |
 | Full game re-sent when only DLC missing | Run `-VerifyOnly` first; ensure CSV is current; check title IDs in filenames |
 | `GameName__timestamp` folders | Update to latest script (merge on install); manually merge duplicates once |
