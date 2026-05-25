@@ -40,6 +40,17 @@ if ($config.post_copy_buffer_seconds) { $params.PostCopyBufferSeconds = [int]$co
 if ($config.install_verify_timeout_seconds) { $params.InstallVerifyTimeoutSeconds = [int]$config.install_verify_timeout_seconds }
 if ($config.small_package_fast_path_mb) { $params.SmallPackageFastPathMb = [int]$config.small_package_fast_path_mb }
 if ($config.small_package_fallback_wait_seconds -ne $null) { $params.SmallPackageFallbackWaitSeconds = [double]$config.small_package_fallback_wait_seconds }
+
+# Deferred verification (default: enabled). Set defer_install_verification: false in config to use per-game MTP polling.
+$deferVerify = $true
+if ($config.PSObject.Properties.Name -contains "defer_install_verification") {
+    $deferVerify = [bool]$config.defer_install_verification
+}
+if ($deferVerify) { $params.DeferInstallVerification = $true }
+if ($config.PSObject.Properties.Name -contains "defer_verify_settle_seconds") {
+    $params.DeferVerifySettleSeconds = [int]$config.defer_verify_settle_seconds
+}
+
 if ($VerifyOnly) { $params.VerifyOnly = $true }
 if ($RequeueMissing) { $params.RequeueMissing = $true }
 if ($VerifyGames -and $VerifyGames.Count -gt 0) { $params.VerifyGames = $VerifyGames }

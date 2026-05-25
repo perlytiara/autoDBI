@@ -278,6 +278,8 @@ F:\SWITCH GAMES\
 | `estimated_transfer_mbps` | Fallback ETA hint | `40` |
 | `post_copy_buffer_seconds` | Cooldown after copy completes | `20` |
 | `disable_auto_requeue_on_default` | Default run skips auto-requeue | `false` |
+| `defer_install_verification` | Skip per-game polling; verify once at the end via CSV | `true` |
+| `defer_verify_settle_seconds` | Wait before final CSV refresh so DBI can drain | `15` |
 
 See [`autodbi.config.example.json`](autodbi.config.example.json) for the full template.
 
@@ -358,6 +360,7 @@ If you improve macOS MTP support, document tested OS version, cable, and tools i
 
 | Problem | Try this |
 | --- | --- |
+| Per-game verify takes 30–100s+ | Deferred verify is on by default — verifies all games once at the end via CSV. Disable with `defer_install_verification: false` only if you want the old per-game polling |
 | Copy hangs after `[copy]` | Ensure Explorer copy dialog is not blocked; or set `disable_explorer_progress_monitor` to `true` |
 | MTP path not found | Reconnect USB, reopen DBI MTP, confirm `Switch*` and `*SD Card install*` in Explorer |
 | Full game re-sent when only DLC missing | Run `-VerifyOnly` first; ensure CSV is current; check title IDs in filenames |

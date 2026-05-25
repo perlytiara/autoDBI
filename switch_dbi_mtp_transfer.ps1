@@ -16,6 +16,8 @@ param(
     [switch]$NoRecursePackages,
     [switch]$SkipInstallVerification,
     [int]$InstallVerifyTimeoutSeconds = 180,
+    [switch]$DeferInstallVerification,
+    [int]$DeferVerifySettleSeconds = 15,
     [switch]$VerifyOnly,
     [switch]$RequeueMissing,
     [string[]]$VerifyGames,
@@ -1376,6 +1378,7 @@ function Process-Queue {
 
     $totalGames = $gameFolders.Length
     $gameIndex = 0
+    $deferredVerify = @()
     foreach ($gameFolder in $gameFolders) {
         $gameIndex++
         Write-Log ""
@@ -1423,6 +1426,18 @@ function Process-Queue {
             continue
         }
 
+        if ($DeferInstallVerification) {
+            $orderedIds = @(Get-TitleIdsFromFiles -Files $ordered)
+            $deferredVerify += [pscustomobject]@{
+                Folder   = $gameFolder
+                Name     = $gameFolder.Name
+                TitleIds = $orderedIds
+                FileCount = $ordered.Length
+            }
+            Write-Log "[queued] $($gameFolder.Name) -> $($ordered.Length) file(s); deferring verify to end of run"
+            continue
+        }
+
         $ctx = Get-ShellContext
         Write-Log "[verify] checking Switch Installed games for '$($gameFolder.Name)'..."
         $verify = Verify-GameInstalled `
@@ -1438,7 +1453,66 @@ function Process-Queue {
         }
     }
 
-    Cleanup-CsvCatalog -Catalog $csvCatalog
+    if ($DeferInstallVerification -and $deferredVerify.Count -gt 0) {
+        Write-Log ""
+        Write-Log "[verify] all transfers queued; waiting ${DeferVerifySettleSeconds}s for DBI to drain before final verify..."
+        Start-Sleep -Seconds $DeferVerifySettleSeconds
+
+        $ctxFinal = $null
+        try {
+            $ctxFinal = Get-ShellContext -RequireInstallFolder:$false
+        } catch {
+            Write-Log "[warn] could not re-acquire Switch shell context for final verify: $($_.Exception.Message)"
+        }
+
+        Cleanup-CsvCatalog -Catalog $csvCatalog
+        $freshCatalog = $null
+        if ($ctxFinal -and $ctxFinal.InstalledGamesFolder) {
+            $freshCatalog = Build-CsvCatalog -InstalledGamesFolderNamespace $ctxFinal.InstalledGamesFolder
+            if ($freshCatalog.Available) {
+                Write-Log "[ok] fresh CSV catalog: $($freshCatalog.ById.Keys.Count) entries ($($freshCatalog.Source))"
+            } else {
+                Write-Log "[warn] fresh CSV catalog unavailable ($($freshCatalog.Source)); leaving deferred games in incoming"
+            }
+        } else {
+            Write-Log "[warn] no Installed games folder available for final verify; leaving deferred games in incoming"
+        }
+
+        $okCount = 0
+        $missCount = 0
+        foreach ($entry in $deferredVerify) {
+            if (-not $freshCatalog -or -not $freshCatalog.Available) {
+                Write-Log "[verify-skip] '$($entry.Name)' (no CSV)"
+                $missCount++
+                continue
+            }
+            $missing = @()
+            foreach ($id in $entry.TitleIds) {
+                if ($freshCatalog.ById.ContainsKey($id)) { continue }
+                if (Is-UpdateLikeId -TitleId $id) {
+                    $baseId = Get-BaseIdFromUpdateId -TitleId $id
+                    if ($baseId -and $freshCatalog.ById.ContainsKey($baseId) -and $freshCatalog.ById[$baseId].Version -gt 0) {
+                        continue
+                    }
+                }
+                $missing += $id
+            }
+            if ($missing.Count -eq 0) {
+                Write-Log "[verify-ok] $($entry.Name) ($($entry.TitleIds.Count) ID(s))"
+                Move-GameFolderToInstalled -GameFolder $entry.Folder
+                $okCount++
+            } else {
+                Write-Log "[verify-miss] $($entry.Name) -> missing: $($missing -join ', ')"
+                Write-Log "[hint] left '$($entry.Name)' in incoming; rerun to retry only the missing packages"
+                $missCount++
+            }
+        }
+        Write-Log "[verify-summary] verified=$okCount, missing/unverified=$missCount, total=$($deferredVerify.Count)"
+
+        Cleanup-CsvCatalog -Catalog $freshCatalog
+    } else {
+        Cleanup-CsvCatalog -Catalog $csvCatalog
+    }
 
     return $true
 }
@@ -1461,6 +1535,8 @@ Write-Log "  Small package fallback wait sec: $SmallPackageFallbackWaitSeconds"
 Write-Log "  Recursive package scan: $(-not $NoRecursePackages)"
 Write-Log "  Install verification: $(-not $SkipInstallVerification)"
 Write-Log "  Install verify timeout sec: $InstallVerifyTimeoutSeconds"
+Write-Log "  Defer install verification: $DeferInstallVerification"
+Write-Log "  Defer verify settle sec: $DeferVerifySettleSeconds"
 Write-Log "  Verify only mode: $VerifyOnly"
 Write-Log "  Requeue missing mode: $RequeueMissing"
 if ($VerifyGames -and $VerifyGames.Count -gt 0) {
