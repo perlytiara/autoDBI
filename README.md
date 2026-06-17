@@ -217,7 +217,7 @@ copy autodbi.config.example.json autodbi.config.json
 powershell -NoProfile -ExecutionPolicy Bypass -File ".\run_windows_from_config.ps1"
 ```
 
-Default run: **verify installed catalog → requeue missing packages → process the incoming queue**.
+Default run: **verify Switch catalog → archive complete incoming games → requeue missing packages → process queue**.
 
 <p align="center">
   <img src="docs/assets/terminal-preview.png" alt="Terminal progress mockup" width="80%" />
@@ -294,7 +294,7 @@ All modes go through `run_windows_from_config.ps1` unless you invoke the PowerSh
 
 | Command | Behavior |
 | --- | --- |
-| **Default** | Verify + requeue missing + process queue |
+| **Default** | Verify Switch CSV → move fully-installed incoming games to installed → requeue missing → transfer remaining |
 | **Verify only** | Pull CSV, report missing title IDs, no transfers |
 | **Requeue missing** | Copy missing packages to incoming only |
 | **Dry run** | Log actions without copying |

@@ -390,6 +390,40 @@ function Filter-NeededFiles {
     }
 }
 
+function Get-MissingTitleIds {
+    param(
+        [string[]]$TitleIds,
+        $CsvCatalog
+    )
+
+    if (-not $CsvCatalog -or -not $CsvCatalog.Available) {
+        return @($TitleIds)
+    }
+
+    $missing = @()
+    foreach ($id in $TitleIds) {
+        if ($CsvCatalog.ById.ContainsKey($id)) { continue }
+        if (Is-UpdateLikeId -TitleId $id) {
+            $baseId = Get-BaseIdFromUpdateId -TitleId $id
+            if ($baseId -and $CsvCatalog.ById.ContainsKey($baseId) -and $CsvCatalog.ById[$baseId].Version -gt 0) {
+                continue
+            }
+        }
+        $missing += $id
+    }
+    return @($missing)
+}
+
+function Test-AllTitleIdsOnSwitch {
+    param(
+        [string[]]$TitleIds,
+        $CsvCatalog
+    )
+    if (-not $TitleIds -or $TitleIds.Count -eq 0) { return $false }
+    if (-not $CsvCatalog -or -not $CsvCatalog.Available) { return $false }
+    return (@(Get-MissingTitleIds -TitleIds $TitleIds -CsvCatalog $CsvCatalog)).Count -eq 0
+}
+
 function Is-UpdateLikeId {
     param([string]$TitleId)
     if (-not $TitleId -or $TitleId.Length -ne 16) { return $false }
@@ -1055,10 +1089,9 @@ function Verify-GameInstalled {
 }
 
 function Resolve-VerifyTargets {
-    $targets = @()
-    $seen = @{}
-
     if ($VerifyGames -and $VerifyGames.Count -gt 0) {
+        $targets = @()
+        $seen = @{}
         $allCandidates = @()
         $allCandidates += @(Get-ChildItem -LiteralPath $InstalledRoot -Directory -ErrorAction SilentlyContinue)
         $allCandidates += @(Get-ChildItem -LiteralPath $IncomingRoot -Directory -ErrorAction SilentlyContinue)
@@ -1069,8 +1102,9 @@ function Resolve-VerifyTargets {
                 $dn = Normalize-Name -Text $dir.Name
                 if (-not $dn) { continue }
                 if ($dn.Contains($wantedNorm) -or $wantedNorm.Contains($dn)) {
-                    if (-not $seen.ContainsKey($dir.FullName)) {
-                        $seen[$dir.FullName] = $true
+                    $key = $dir.FullName.ToLowerInvariant()
+                    if (-not $seen.ContainsKey($key)) {
+                        $seen[$key] = $true
                         $targets += $dir
                     }
                 }
@@ -1079,10 +1113,23 @@ function Resolve-VerifyTargets {
         return @($targets | Sort-Object Name)
     }
 
-    return @(
-        Get-ChildItem -LiteralPath $InstalledRoot -Directory -ErrorAction SilentlyContinue |
-            Sort-Object Name
-    )
+    # Default: verify both installed and incoming so we can archive complete incoming games first.
+    $byNorm = @{}
+    $installedDirs = @(Get-ChildItem -LiteralPath $InstalledRoot -Directory -ErrorAction SilentlyContinue)
+    $incomingDirs = @(Get-ChildItem -LiteralPath $IncomingRoot -Directory -ErrorAction SilentlyContinue)
+
+    foreach ($dir in $installedDirs) {
+        $norm = Normalize-Name -Text $dir.Name
+        if ($norm) { $byNorm[$norm] = $dir }
+    }
+    foreach ($dir in $incomingDirs) {
+        $norm = Normalize-Name -Text $dir.Name
+        if (-not $norm) { continue }
+        # Prefer incoming folder when the same game exists in both places.
+        $byNorm[$norm] = $dir
+    }
+
+    return @($byNorm.Values | Sort-Object Name)
 }
 
 function Invoke-VerifyOnly {
@@ -1170,23 +1217,8 @@ function Invoke-VerifyOnly {
         $missingIds = @()
         $presentIds = @()
         if ($csvCatalog.Available -and $ids.Count -gt 0) {
-            foreach ($id in $ids) {
-                $has = $csvCatalog.ById.ContainsKey($id)
-                if (-not $has -and (Is-UpdateLikeId -TitleId $id)) {
-                    $baseId = Get-BaseIdFromUpdateId -TitleId $id
-                    if ($baseId -and $csvCatalog.ById.ContainsKey($baseId)) {
-                        $baseEntry = $csvCatalog.ById[$baseId]
-                        if ($baseEntry.Version -gt 0) {
-                            $has = $true
-                        }
-                    }
-                }
-                if ($has) {
-                    $presentIds += $id
-                } else {
-                    $missingIds += $id
-                }
-            }
+            $missingIds = @(Get-MissingTitleIds -TitleIds $ids -CsvCatalog $csvCatalog)
+            $presentIds = @($ids | Where-Object { $missingIds -notcontains $_ })
         }
 
         $status = "missing_on_switch"
@@ -1248,6 +1280,35 @@ function Invoke-VerifyOnly {
     }
 }
 
+function Archive-CompleteFromIncoming {
+    param($VerifyReport)
+
+    if (-not $VerifyReport -or -not $VerifyReport.Installed) {
+        return 0
+    }
+
+    $archived = 0
+    foreach ($row in @($VerifyReport.Installed)) {
+        if ($row.Source -ne "incoming_dir") { continue }
+
+        $folderPath = Join-Path $IncomingRoot $row.Game
+        if (-not (Test-Path -LiteralPath $folderPath)) { continue }
+
+        $folder = Get-Item -LiteralPath $folderPath
+        Write-Log "[archive] all packages on Switch; moving incoming -> installed: $($row.Game)"
+        Move-GameFolderToInstalled -GameFolder $folder
+        $archived++
+    }
+
+    if ($archived -gt 0) {
+        Write-Log "[archive] moved $archived fully-installed game(s) from incoming to installed"
+    } else {
+        Write-Log "[archive] no incoming games were fully installed on Switch"
+    }
+
+    return $archived
+}
+
 function Requeue-MissingFromInstalled {
     param($MissingRows)
 
@@ -1264,9 +1325,19 @@ function Requeue-MissingFromInstalled {
         }
         $seenGames[$gameKey] = $true
 
+        if ($row.PSObject.Properties.Name -contains "Source" -and $row.Source -eq "incoming_dir") {
+            Write-Log "[requeue] skip '$game' - already in incoming; queue pass will install missing packages only"
+            continue
+        }
+
         $candidate = Join-Path $InstalledRoot $game
         if (-not (Test-Path -LiteralPath $candidate)) {
-            Write-Log "[warn] missing game folder not found in installed root: $game"
+            $incomingCandidate = Join-Path $IncomingRoot $game
+            if (Test-Path -LiteralPath $incomingCandidate) {
+                Write-Log "[requeue] skip '$game' - folder is in incoming, not installed"
+                continue
+            }
+            Write-Log "[warn] missing game folder not found in installed or incoming: $game"
             continue
         }
 
@@ -1477,7 +1548,8 @@ function Process-Queue {
             Write-Log "[plan] skipped already-installed packages: $($skipped.Count)"
         }
         if (-not $allFiles -or $allFiles.Length -eq 0) {
-            Write-Log "[skip] all package IDs already appear installed for this game"
+            Write-Log "[ok] all package IDs already on Switch; archiving to installed"
+            Move-GameFolderToInstalled -GameFolder $gameFolder
             continue
         }
 
@@ -1565,17 +1637,7 @@ function Process-Queue {
                 $missCount++
                 continue
             }
-            $missing = @()
-            foreach ($id in $entry.TitleIds) {
-                if ($freshCatalog.ById.ContainsKey($id)) { continue }
-                if (Is-UpdateLikeId -TitleId $id) {
-                    $baseId = Get-BaseIdFromUpdateId -TitleId $id
-                    if ($baseId -and $freshCatalog.ById.ContainsKey($baseId) -and $freshCatalog.ById[$baseId].Version -gt 0) {
-                        continue
-                    }
-                }
-                $missing += $id
-            }
+            $missing = @(Get-MissingTitleIds -TitleIds $entry.TitleIds -CsvCatalog $freshCatalog)
             if ($missing.Count -eq 0) {
                 Write-Log "[verify-ok] $($entry.Name) ($($entry.TitleIds.Count) ID(s))"
                 Move-GameFolderToInstalled -GameFolder $entry.Folder
@@ -1635,15 +1697,21 @@ if ($VerifyOnly) {
 
 if ($RequeueMissing) {
     $report = Invoke-VerifyOnly -Quiet
+    Write-Log "[preflight] verify summary: installed=$($report.Installed.Count), pending=$($report.Pending.Count), missing=$($report.Missing.Count)"
+    [void](Archive-CompleteFromIncoming -VerifyReport $report)
+
     $missingRows = @($report.Missing)
-    Write-Log "[requeue] verify summary before requeue: installed=$($report.Installed.Count), pending=$($report.Pending.Count), missing=$($missingRows.Count)"
     if ($missingRows.Count -gt 0) {
-        Write-Log "[requeue] missing games:"
+        Write-Log "[requeue] games with missing packages on Switch:"
         $missingRows | Sort-Object Game | ForEach-Object { Write-Log ("  - " + $_.Game) }
         Requeue-MissingFromInstalled -MissingRows $missingRows
     } else {
         Write-Log "[requeue] nothing to move; no missing games."
     }
+} else {
+    $report = Invoke-VerifyOnly -Quiet
+    Write-Log "[preflight] verify summary: installed=$($report.Installed.Count), pending=$($report.Pending.Count), missing=$($report.Missing.Count)"
+    [void](Archive-CompleteFromIncoming -VerifyReport $report)
 }
 
 do {
